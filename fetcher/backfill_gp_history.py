@@ -17,6 +17,7 @@ from __future__ import annotations
 import gzip
 import json
 import os
+import re
 import sys
 import time
 from datetime import datetime, timedelta
@@ -278,6 +279,15 @@ def _write_window(day_tag: str, records: List[Dict]) -> Path:
     return out
 
 
+def _published_days():
+    days = {p.name for p in BACKFILL_DIR.glob("*.jsonl.gz")}
+    listing = os.environ.get("BACKFILL_ASSETS")
+    if listing:
+        days.update(name for name in Path(listing).read_text().splitlines()
+                    if re.fullmatch(r"\d{4}-\d{2}-\d{2}\.jsonl\.gz", name))
+    return sorted(days)
+
+
 def main() -> int:
     end = datetime.fromisoformat(DEFAULT_END + "T00:00:00")
     try:
@@ -403,7 +413,7 @@ def main() -> int:
                         if frontier_done and q_index < len(segments) else None),
         "queue_next": q_next.isoformat() if q_next else None,
         "queue_segments_total": len(segments),
-        "files": sorted(p.name for p in BACKFILL_DIR.glob("*.jsonl.gz")),
+        "files": _published_days(),
     }
     # _write_window is the only other thing that creates this directory, so a
     # run whose FIRST window fails (or is genuinely empty) would otherwise

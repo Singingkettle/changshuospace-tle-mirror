@@ -88,3 +88,17 @@ class FreshnessTests(unittest.TestCase):
         self.assertFalse(plan.due({"fetched_at_utc": "2026-12-16T18:00:00Z"}, now))
         self.assertTrue(plan.due(None, now))
         self.assertTrue(plan.due({"fetched_at_utc": "2026-12-15T18:00:00Z"}, now))
+
+    def test_index_published_and_new_backfill_days(self):
+        """2026-12-17: restoring every day repeatedly wasted the pre-query window."""
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            index = root / "remote"
+            index.write_text("2026-12-01.jsonl.gz\n2026-12-02.jsonl.gz\n"
+                             "manifest.json\n../unrelated.jsonl.gz\n")
+            (root / "2026-12-02.jsonl.gz").touch()
+            (root / "2026-12-03.jsonl.gz").touch()
+            with patch.dict(os.environ, BACKFILL_ASSETS=str(index)), \
+                    patch.object(history, "BACKFILL_DIR", root):
+                self.assertEqual(history._published_days(), [
+                    "2026-12-01.jsonl.gz", "2026-12-02.jsonl.gz", "2026-12-03.jsonl.gz"])

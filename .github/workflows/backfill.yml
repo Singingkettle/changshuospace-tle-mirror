@@ -60,60 +60,31 @@ jobs:
 
       - name: Prune old day files (keep release under GitHub's 1000-asset cap)
         # Runs BEFORE restore/fetch: guarantees upload headroom before any
-        # Space-Track quota is spent, and restore then only re-downloads what
+        # Space-Track quota is spent, and restore then only indexes what
         # is still on the release (so the regenerated manifest never lists a
         # pruned file). See fetcher/prune_release_assets.sh.
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash fetcher/prune_release_assets.sh backfill-latest 500 800
 
-      - name: Restore cursor + previous backfill assets
+      - name: Restore the frontier and index published days without downloading them
         env:
           GH_TOKEN: ${{ github.token }}
+          REPAIR_START: ${{ github.event.inputs.start }}
         run: |
-          set -e
+          set -euo pipefail
           mkdir -p data/backfill
-          # Pull previous cursor / assets from the rolling backfill release
-          # if it exists; ignore failures on the very first run.
-          # Does a release cursor EXIST upstream? Answering this BEFORE the
-          # download is what lets the fetcher tell "first run ever" apart
-          # from "restore failed" — conflating them is how a single failed
-          # download silently rewound the frontier ~100 EPOCH-days and then
-          # published the rewound cursor (found 2026-08-08).
-          if gh api "repos/${GITHUB_REPOSITORY}/releases/tags/backfill-latest" \
-               --jq '.assets[].name' 2>/dev/null | grep -qx 'backfill_cursor.json'; then
-            CURSOR_EXISTS=1
-          else
-            CURSOR_EXISTS=0
+          # This is an established rolling release. An unavailable listing
+          # is never evidence of a first run. Fail before querying any days.
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/backfill-latest" \
+            --jq '.assets[].name' > "$RUNNER_TEMP/backfill-assets.txt"
+          grep -qx 'backfill_cursor.json' "$RUNNER_TEMP/backfill-assets.txt"
+          if [ -z "$REPAIR_START" ]; then
+            gh release download backfill-latest --pattern backfill_cursor.json --dir data
+            test -s data/backfill_cursor.json
           fi
-          echo "upstream cursor asset present: ${CURSOR_EXISTS}"
-
-          gh release download backfill-latest \
-            --pattern 'backfill_cursor.json' \
-            --pattern 'manifest.json' \
-            --pattern '*.jsonl.gz' \
-            --dir data/backfill \
-            --clobber 2>/dev/null || true
-
-          if [ "${CURSOR_EXISTS}" = "1" ] && [ ! -f data/backfill/backfill_cursor.json ]; then
-            echo "::error::cursor asset exists upstream but could not be downloaded — refusing to run rather than rewind the frontier"
-            echo "BACKFILL_CURSOR_RESTORED=0" >> "$GITHUB_ENV"
-            exit 1
-          fi
-          echo "BACKFILL_CURSOR_RESTORED=${CURSOR_EXISTS}" >> "$GITHUB_ENV"
-          # The saved cursor wins UNLESS a manual 'start' override was given.
-          # Without this guard the restore always clobbered the override, so
-          # the documented input was dead code and a skipped EPOCH-day could
-          # never be re-fetched (found 2026-08-08 while repairing five such
-          # days). Day files already on the release are re-downloaded above
-          # and re-uploaded with --clobber, so a repair run cannot lose them.
-          if [ -n "${{ github.event.inputs.start }}" ]; then
-            rm -f data/backfill_cursor.json
-            echo "start override given (${{ github.event.inputs.start }}) — ignoring saved cursor"
-          elif [ -f data/backfill/backfill_cursor.json ]; then
-            cp data/backfill/backfill_cursor.json data/backfill_cursor.json
-            echo "restored cursor: $(cat data/backfill_cursor.json)"
-          fi
+          echo "BACKFILL_CURSOR_RESTORED=1" >> "$GITHUB_ENV"
+          echo "BACKFILL_ASSETS=$RUNNER_TEMP/backfill-assets.txt" >> "$GITHUB_ENV"
 
       - name: Run backfill window(s)
         working-directory: fetcher
@@ -131,25 +102,19 @@ jobs:
           # rolling default could never have taken effect while it was set.
           BACKFILL_END: ${{ github.event.inputs.end || '' }}
           BACKFILL_BETWEEN_SECONDS: "40"
-        run: python backfill_gp_history.py
-
-      - name: Stage cursor into release dir
+        id: windows
         run: |
-          mkdir -p data/backfill
-          # A REPAIR run (manual 'start' override) must publish its day files
-          # but must NOT publish its cursor: the cursor is the frontier of the
-          # contiguous sweep, and a repair starts deliberately BEHIND it, so
-          # overwriting the release copy would rewind the frontier by ~100
-          # days and make every scheduled run redo work already done.
-          if [ -n "${{ github.event.inputs.start }}" ]; then
-            rm -f data/backfill/backfill_cursor.json
-            echo "repair run — frontier cursor left untouched on the release"
-          elif [ -f data/backfill_cursor.json ]; then
-            cp data/backfill_cursor.json data/backfill/backfill_cursor.json
+          python backfill_gp_history.py
+          if [ -s ../data/backfill/manifest.json ]; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
           fi
-          ls -la data/backfill || true
+
+      - name: Stage the frontier only for a non-repair run
+        if: steps.windows.outputs.publish == 'true' && github.event.inputs.start == ''
+        run: cp data/backfill_cursor.json data/backfill/backfill_cursor.json
 
       - name: Publish rolling backfill-latest Release
+        if: steps.windows.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

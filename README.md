@@ -14,6 +14,10 @@ can still publish healthy groups and carry valid older assets with their
 original fetched_at_utc. Check manifest.upstream_errors and the Action outcome.
 An authentication rejection stops the session; check account access before
 retrying. The separate backfill workflow keeps its cursor on a failed window.
+It requires the existing backfill-latest cursor and uses the release inventory
+after retention plus the current batch to index daily files. It never restores
+hundreds of day payloads into the runner. A manual repair does not replace
+the frontier. A missing listing or cursor requires investigation, not a reset.
 
 ## Layout
 
