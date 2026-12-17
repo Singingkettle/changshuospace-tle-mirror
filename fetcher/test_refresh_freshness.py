@@ -15,6 +15,23 @@ import spacetrack_session as auth
 
 
 class FreshnessTests(unittest.TestCase):
+    def test_public_workflow_cannot_publish_private_data(self):
+        """2026-12-17: the public runner and local collector had independent credentials."""
+        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/refresh.yml").read_text()
+        for word in ("SPACETRACK_", "refresh_spacetrack", "fetch_spacetrack", "reviewed:"):
+            self.assertNotIn(word, workflow)
+        self.assertIn('PUBLIC_GROUPS_ONLY: "1"', workflow)
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, PUBLIC_GROUPS_ONLY="1"):
+            data = Path(folder)
+            path = data / "manifest.json"
+            with patch.object(build, "DATA_DIR", data), patch.object(build, "MANIFEST_PATH", path):
+                (data / "starlink.json").write_text("[{}]")
+                (data / "jcat_satcat.tsv").touch()
+                self.assertEqual(build.main(), 0)
+                self.assertEqual(json.loads(path.read_text())["spacetrack_decision"], "SERVER_MANAGED")
+                (data / "satcat.json").write_text("[{}]")
+                self.assertNotEqual(build.main(), 0)
+
     def test_rejected_handshake(self):
         with patch.object(auth.requests, "Session") as factory, patch.object(auth, "os"):
             session = factory.return_value

@@ -1,27 +1,11 @@
 # changshuospace-tle-mirror
 
-GitHub Actions–driven mirror of CelesTrak + Space-Track GP/SATCAT data,
-scheduled hourly as a rolling **`latest`** Release plus a daily
-date-stamped tag for rollback.
-
-The China-side production server (`backend/services/data_puller.py`) pulls
-JSON assets from this Release through several CDNs (raw.githubusercontent,
-ghproxy, jsdelivr, OSS), so it never has to talk to CelesTrak / Space-Track
-directly. Each refresh checks the previous manifest against the release.
-The ordinary group refresh stays hourly. For authorized access only,
-one daily session after 17:00 UTC fetches SATCAT and the GP catalogue.
-Derive recent decays and group supplements locally, never by polling each name.
-A shared, non-secret release marker reserves a minimum 24-hour interval before
-login. If no marker exists, a run was interrupted or access was refused, the
-owner must review account authorization and previous consumption in the daily
-window. No manual dispatch bypasses the minimum interval. Prior metadata must
-be readable. Do not remove markers or switch identities to retry.
-
-Healthy groups still publish if a required asset is missing. Previous valid
-assets keep their original fetched_at_utc. Check manifest.upstream_errors and
-the Action outcome. The separate history workflow only inventories retained
-assets. Keep all existing day files and the frontier; use already downloaded
-official annual archives on the consumer for bulk history.
+GitHub Actions publishes hourly CelesTrak groups and public JCAT status.
+The server owns Space-Track access. This workflow never receives Space-Track
+credentials, performs a login, or carries forward Space-Track products.
+Previously published files are not deleted by this change. The separate
+history workflow inventories retained files only. Preserve previous rate
+reservations and historical data when changing collectors.
 
 Policy: https://www.space-track.org/documentation#api-use-guidelines
 
@@ -32,8 +16,6 @@ Policy: https://www.space-track.org/documentation#api-use-guidelines
 fetcher/
   constellations.py                # group → CelesTrak slug + name patterns
   fetch_celestrak.py               # GP JSON per group via gp.php?FORMAT=json
-  refresh_spacetrack.py            # release validation, scheduling and reporting
-  fetch_spacetrack.py              # SATCAT, GP catalogue, decays and GP fallback
   build_release.py                 # write data/<group>.json + manifest.json
   requirements.txt
 data/                              # generated (gitignored, only present in releases)
@@ -45,10 +27,7 @@ data/                              # generated (gitignored, only present in rele
 2. `git init && git add . && git commit -m "init"` in this folder, then
    `git remote add origin git@github.com:your-org/changshuospace-tle-mirror.git`
    and `git push -u origin main`
-3. In GitHub repo Settings → Secrets and variables → Actions, add:
-   - `SPACETRACK_USER` — one authorized mirror identity, maintained by its owner.
-     Do not reuse it in the emergency collector or rotate identities on refusal.
-   - `SPACETRACK_PASS`
+3. No external data-provider secrets are required.
 4. Settings → Actions → General → Workflow permissions → "Read and write"
    so the workflow can publish Releases.
 5. The first cron run (or `Run workflow` from the Actions tab) will publish
@@ -56,12 +35,8 @@ data/                              # generated (gitignored, only present in rele
 
 ## Output schema
 
-`spacetrack_decision` describes this run only. `REVIEW_REQUIRED`,
-`OUTSIDE_WINDOW`, `DAILY_BUDGET`, `METADATA_UNAVAILABLE` and
-`RESERVATION_FAILED` all mean **no login sent**. `REFRESH_ATTEMPTED`
-means the refresh code ran, not that login or any data query succeeded.
-`UNKNOWN` indicates missing decision metadata. `upstream_errors` can carry
-earlier failures; it is not a count of new login attempts.
+The `SERVER_MANAGED` flag states that the publisher does not own these
+products. It does not authorize downstream network requests.
 
 `manifest.json`
 
@@ -79,13 +54,7 @@ earlier failures; it is not a count of new login attempts.
     },
     ...
   },
-  "satcat": {
-    "url": "...",
-    "sha256": "...",
-    "record_count": 60123,
-    "fetched_at_utc": "...",
-    "source": "spacetrack"
-  }
+  "spacetrack_decision": "SERVER_MANAGED"
 }
 ```
 

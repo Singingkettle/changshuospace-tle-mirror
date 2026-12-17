@@ -61,6 +61,15 @@ def main() -> int:
         print(f"[build_release] {DATA_DIR} missing — nothing to publish")
         return 1
 
+    public = os.environ.get("PUBLIC_GROUPS_ONLY") == "1"
+    if public:
+        from constellations import ALL_SLUGS
+
+        allowed = {slug + ".json" for slug in ALL_SLUGS} | {"manifest.json", "jcat_status.json"}
+        if any(path.is_symlink() or path.name not in allowed
+               for path in DATA_DIR.iterdir() if path.name.endswith((".json", ".jsonl.gz"))):
+            print("[build_release] unexpected file in public release directory")
+            return 1
     owner = os.environ.get("GH_OWNER", "OWNER")
     repo = os.environ.get("GH_REPO", "REPO")
     tag = os.environ.get("GH_TAG", "latest")
@@ -155,7 +164,7 @@ def main() -> int:
     # always describes bytes that are actually downloadable, with the sha256
     # they still hash to.
     prev_path = os.environ.get("CARRY_FORWARD_MANIFEST", "").strip()
-    if prev_path:
+    if prev_path and not public:
         try:
             prev = json.loads(Path(prev_path).read_text(encoding="utf-8"))
         except Exception as exc:
@@ -175,7 +184,9 @@ def main() -> int:
                   f"release, sha256={str(entry.get('sha256'))[:12]})")
 
     report = os.environ.get("SPACETRACK_REPORT")
-    if report:
+    if public:
+        manifest["spacetrack_decision"] = "SERVER_MANAGED"
+    elif report:
         try:
             errors = json.loads(Path(report).read_text())
         except (OSError, ValueError):

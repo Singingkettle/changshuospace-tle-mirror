@@ -6,11 +6,6 @@ on:
   schedule:
     - cron: "15 * * * *"
   workflow_dispatch:
-    inputs:
-      reviewed:
-        description: "Owner confirmed Space-Track authorization and prior usage; cannot override daily budget"
-        required: false
-        default: "false"
 
 permissions:
   contents: write   # needed to publish/update the rolling 'latest' Release
@@ -21,11 +16,7 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
 concurrency:
-  # Shared with backfill.yml: one Space-Track credential, one group. See the
-  # note there. Serialising the two workflows costs nothing (refresh takes
-  # ~7 min, backfill ~4 min, against a 60-min cron) and removes the only
-  # structural way two runners can hit the account at once.
-  group: spacetrack-account
+  group: public-group-refresh
   cancel-in-progress: false
 
 jobs:
@@ -47,62 +38,9 @@ jobs:
       - name: Install deps
         run: pip install -r fetcher/requirements.txt
 
-      - name: Check previous assets on every run, including daily refreshes
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh api "repos/$GITHUB_REPOSITORY/releases/tags/latest" --jq '.assets' \
-            > "$RUNNER_TEMP/assets.json" || echo "::warning::Release metadata unavailable"
-          gh release download latest --pattern manifest.json -O "$RUNNER_TEMP/prev.json" \
-            || echo "::warning::Previous manifest unavailable"
-
       - name: Fetch CelesTrak (all constellations)
         working-directory: fetcher
         run: python fetch_celestrak.py
-
-      - name: Detect empty + forced groups (need ST fallback)
-        id: empty_groups
-        working-directory: fetcher
-        run: |
-          set -e
-          python - <<'PY'
-          import json, os, pathlib
-          import sys
-          sys.path.insert(0, '.')
-          from constellations import FORCE_SPACETRACK_SLUGS
-          data = pathlib.Path('../data')
-          empty = []
-          for f in sorted(data.glob('*.json')):
-              if f.name == 'manifest.json':
-                  continue
-              try:
-                  recs = json.loads(f.read_text() or '[]')
-              except Exception:
-                  recs = []
-              if not recs:
-                  empty.append(f.stem)
-          # Always-augment slugs (yinhe / lynk) - filter the GP catalogue so the union of
-          # CelesTrak + ST gets published.
-          for slug in FORCE_SPACETRACK_SLUGS:
-              if slug not in empty:
-                  empty.append(slug)
-          out = os.environ.get('GITHUB_OUTPUT')
-          with open(out, 'a') as fh:
-              fh.write(f"empty_slugs={' '.join(empty)}\n")
-          print('empty_or_forced:', empty)
-          PY
-
-      - name: Refresh Space-Track assets in one session
-        id: spacetrack
-        continue-on-error: true
-        working-directory: fetcher
-        env:
-          SPACETRACK_USER: ${{ secrets.SPACETRACK_USER }}
-          SPACETRACK_PASS: ${{ secrets.SPACETRACK_PASS }}
-          GH_TOKEN: ${{ github.token }}
-          REVIEWED: ${{ github.event.inputs.reviewed }}
-          EMPTY_SLUGS: ${{ steps.empty_groups.outputs.empty_slugs }}
-        run: python refresh_spacetrack.py
 
       - name: Fetch JCAT operational status (planet4589)
         working-directory: fetcher
@@ -116,9 +54,7 @@ jobs:
           GH_OWNER: ${{ github.repository_owner }}
           GH_REPO:  ${{ github.event.repository.name }}
           GH_TAG:   latest
-          CARRY_FORWARD_MANIFEST: ${{ runner.temp }}/verified.json
-          SPACETRACK_REPORT: ${{ runner.temp }}/errors.json
-          SPACETRACK_DECISION: ${{ steps.spacetrack.outputs.decision }}
+          PUBLIC_GROUPS_ONLY: "1"
         run: python build_release.py
 
       - name: Upload to rolling 'latest' Release
@@ -133,17 +69,15 @@ jobs:
             data
 
       - name: Tag a daily snapshot (UTC)
-        if: steps.spacetrack.outputs.snapshot == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           DAY_TAG=$(date -u +%Y%m%d)
-          bash fetcher/upload_release_assets.sh \
-            "$DAY_TAG" \
-            "TLE mirror $DAY_TAG" \
-            "Daily snapshot for $DAY_TAG (UTC)." \
-            "${GITHUB_SHA}" \
-            data
+          if ! gh release view "$DAY_TAG" >/dev/null 2>&1; then
+            bash fetcher/upload_release_assets.sh \
+              "$DAY_TAG" "TLE mirror $DAY_TAG" "Public groups $DAY_TAG (UTC)." \
+              "${GITHUB_SHA}" data
+          fi
 
       - name: Prune snapshots older than 7 days
         env:
@@ -158,9 +92,3 @@ jobs:
                 gh release delete "$TAG" --yes --cleanup-tag || true
               fi
             done
-
-      - name: Report upstream failure after publishing healthy groups
-        if: steps.spacetrack.outcome == 'failure'
-        run: |
-          echo "::error::Space-Track degraded; see upstream_errors in the rolling manifest"
-          exit 1
