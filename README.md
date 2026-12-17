@@ -1,23 +1,29 @@
 # changshuospace-tle-mirror
 
 GitHub Actions–driven mirror of CelesTrak + Space-Track GP/SATCAT data,
-re-published every 6 hours as a rolling **`latest`** Release plus a daily
+scheduled hourly as a rolling **`latest`** Release plus a daily
 date-stamped tag for rollback.
 
 The China-side production server (`backend/services/data_puller.py`) pulls
 JSON assets from this Release through several CDNs (raw.githubusercontent,
 ghproxy, jsdelivr, OSS), so it never has to talk to CelesTrak / Space-Track
-directly. Any one Action failure is just a missed cycle — the puller falls
-back to the previous Release.
+directly. Each refresh checks the previous manifest against the release.
+SATCAT and GP catalogue have independent 20-hour gates; decays run hourly.
+Empty or failed critical queries never publish an empty file. A failed refresh
+can still publish healthy groups and carry valid older assets with their
+original fetched_at_utc. Check manifest.upstream_errors and the Action outcome.
+An authentication rejection stops the session; check account access before
+retrying. The separate backfill workflow keeps its cursor on a failed window.
 
 ## Layout
 
 ```
-.github/workflows/refresh.yml      # cron: 0 */6 * * *
+.github/workflows/refresh.yml      # cron: 15 * * * *
 fetcher/
   constellations.py                # group → CelesTrak slug + name patterns
   fetch_celestrak.py               # GP JSON per group via gp.php?FORMAT=json
-  fetch_spacetrack.py              # SATCAT (1×/day) + GP fallback for misses
+  refresh_spacetrack.py            # release validation, scheduling and reporting
+  fetch_spacetrack.py              # SATCAT, GP catalogue, decays and GP fallback
   build_release.py                 # write data/<group>.json + manifest.json
   requirements.txt
 data/                              # generated (gitignored, only present in releases)

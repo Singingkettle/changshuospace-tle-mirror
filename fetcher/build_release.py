@@ -97,6 +97,9 @@ def main() -> int:
             ).strftime("%Y-%m-%dT%H:%M:%SZ"),
         }
         slug = path.stem
+        if slug in ("satcat", "gp_catalogue", "decays") and meta["record_count"] <= 0:
+            print(f"[build_release] refusing invalid {slug}")
+            return 1
         if slug == "satcat":
             meta["source"] = "spacetrack"
             satcat_meta = meta
@@ -163,11 +166,24 @@ def main() -> int:
             if key in manifest or key not in prev:
                 continue
             entry = dict(prev[key])
+            if not entry.get("sha256") or entry.get("record_count", 0) <= 0:
+                continue
             entry["carried_forward"] = True
             manifest[key] = entry
             print(f"[build_release] carried forward '{key}' from the previous "
                   f"manifest (not regenerated this run, asset still on the "
                   f"release, sha256={str(entry.get('sha256'))[:12]})")
+
+    report = os.environ.get("SPACETRACK_REPORT")
+    if report:
+        try:
+            errors = json.loads(Path(report).read_text())
+        except (OSError, ValueError):
+            errors = {"refresh": "REFRESH_FAILED"}
+        for key in ("satcat", "gp_catalogue", "decays"):
+            if key not in manifest:
+                errors.setdefault(key, "MISSING")
+        manifest["upstream_errors"] = errors
 
     MANIFEST_PATH.write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2)

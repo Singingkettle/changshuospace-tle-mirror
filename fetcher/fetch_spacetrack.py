@@ -1,7 +1,8 @@
 """
 Pull from Space-Track.org as fallback / SATCAT primary.
 
-Three modes:
+Modes:
+  * `python fetch_spacetrack.py gp_catalogue` — on-orbit catalogue
   * `python fetch_spacetrack.py satcat` — full SATCAT JSON (1×/day)
   * `python fetch_spacetrack.py decays` — SATCAT rows for objects decayed
     within the last DECAY_WINDOW_DAYS (small payload, safe to run hourly).
@@ -22,20 +23,18 @@ most a few times per cycle, well under the 30 req/min limit.
 from __future__ import annotations
 
 import json
-import os
 import sys
 import time
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List
 
 import requests
 
 from constellations import CONSTELLATIONS
 from tle_synthesizer import fill_missing_tle_lines
 
-BASE_URL = "https://www.space-track.org"
-LOGIN_URL = f"{BASE_URL}/ajaxauth/login"
-LOGOUT_URL = f"{BASE_URL}/ajaxauth/logout"
+from spacetrack_session import BASE_URL, login, logout as _logout
+
 TIMEOUT = 180
 USER_AGENT = "changshuospace-tle-mirror/1 (+https://github.com)"
 
@@ -46,59 +45,41 @@ DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 DECAY_WINDOW_DAYS = 45
 
 
-def _login() -> Optional[requests.Session]:
-    user = os.environ.get("SPACETRACK_USER")
-    pwd = os.environ.get("SPACETRACK_PASS")
-    if not user or not pwd:
-        print("[spacetrack] SPACETRACK_USER/PASS not set; skipping",
-              file=sys.stderr)
-        return None
-    s = requests.Session()
-    s.headers["User-Agent"] = USER_AGENT
-    try:
-        r = s.post(LOGIN_URL, data={"identity": user, "password": pwd},
-                   timeout=60)
-        if r.status_code == 200 and "error" not in r.text.lower():
-            print(f"[spacetrack] login OK as {user[:3]}***")
-            return s
-        print(f"[spacetrack] login failed status={r.status_code}",
-              file=sys.stderr)
-    except requests.RequestException as exc:
-        print(f"[spacetrack] login error: {exc}", file=sys.stderr)
-    return None
+def _login():
+    return login(USER_AGENT)
 
 
-def _logout(session: requests.Session) -> None:
+class QueryFailed(RuntimeError):
+    """Only stable, non-sensitive codes may be emitted to the manifest."""
+
+
+def _query(session: requests.Session, path: str) -> List[Dict]:
     try:
-        session.get(LOGOUT_URL, timeout=30)
+        response = session.get(BASE_URL + path, timeout=TIMEOUT)
     except requests.RequestException:
-        pass
-
-
-def _query(session: requests.Session, path: str) -> Optional[List[Dict]]:
-    url = f"{BASE_URL}{path}"
+        raise QueryFailed("TRANSPORT") from None
+    if response.status_code in (401, 403):
+        raise QueryFailed("AUTH_REJECTED")
+    if response.status_code == 429:
+        raise QueryFailed("RATE_LIMITED")
+    if response.status_code != 200:
+        raise QueryFailed("QUERY_FAILED")
     try:
-        r = session.get(url, timeout=TIMEOUT)
-    except requests.RequestException as exc:
-        print(f"[spacetrack] query error {path}: {exc}", file=sys.stderr)
-        return None
-    if r.status_code != 200:
-        print(f"[spacetrack] HTTP {r.status_code} for {path}: "
-              f"{r.text[:200]}", file=sys.stderr)
-        return None
-    try:
-        return r.json()
-    except json.JSONDecodeError as exc:
-        print(f"[spacetrack] non-JSON response for {path}: {exc}",
-              file=sys.stderr)
-        return None
+        rows = response.json()
+    except ValueError:
+        raise QueryFailed("INVALID_RESPONSE") from None
+    if not isinstance(rows, list) or not all(
+        isinstance(row, dict) and str(row.get("NORAD_CAT_ID")).isdigit() for row in rows
+    ):
+        raise QueryFailed("INVALID_RESPONSE")
+    return rows
 
 
 def fetch_satcat(session: requests.Session) -> List[Dict]:
     path = ("/basicspacedata/query/class/satcat/orderby/NORAD_CAT_ID%20asc/"
             "format/json")
     print("[spacetrack] fetching full SATCAT...")
-    data = _query(session, path) or []
+    data = _query(session, path)
     print(f"[spacetrack] satcat -> {len(data)} records")
     return data
 
@@ -115,7 +96,7 @@ def fetch_recent_decays(session: requests.Session) -> List[Dict]:
             f"DECAY/%3Enow-{DECAY_WINDOW_DAYS}/"
             f"orderby/DECAY%20desc/format/json")
     print(f"[spacetrack] fetching decays (last {DECAY_WINDOW_DAYS} days)...")
-    data = _query(session, path) or []
+    data = _query(session, path)
     print(f"[spacetrack] decays -> {len(data)} records")
     return data
 
@@ -145,7 +126,7 @@ def fetch_gp_catalogue(session: requests.Session) -> List[Dict]:
         "epoch/%3Enow-30/orderby/EPOCH%20desc/format/json"
     )
     print("[spacetrack] fetching FULL on-orbit GP catalogue...")
-    recs = _query(session, path) or []
+    recs = _query(session, path)
     by_norad: Dict[int, Dict] = {}
     for r in recs:
         nid = r.get("NORAD_CAT_ID")
@@ -173,7 +154,7 @@ def fetch_gp_for_slug(session: requests.Session, slug: str) -> List[Dict]:
             f"decay_date/null-val/epoch/%3Enow-30/"
             f"orderby/EPOCH%20desc/format/json"
         )
-        recs = _query(session, path) or []
+        recs = _query(session, path)
         for r in recs:
             nid = r.get("NORAD_CAT_ID")
             if nid and int(nid) not in by_norad:
@@ -183,99 +164,90 @@ def fetch_gp_for_slug(session: requests.Session, slug: str) -> List[Dict]:
     return list(by_norad.values())
 
 
-def main() -> int:
-    if len(sys.argv) < 2:
-        print("usage: fetch_spacetrack.py satcat | decays | gp_catalogue "
-              "| gp <slug> [<slug> ...]",
-              file=sys.stderr)
-        return 1
-
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    mode = sys.argv[1]
-    session = _login()
-    if not session:
-        return 0  # soft-fail: a missed ST cycle is fine, mirror still ships
-                  # whatever CelesTrak gave us
-
-    try:
-        if mode == "satcat":
-            records = fetch_satcat(session)
-            (DATA_DIR / "satcat.json").write_text(
-                json.dumps(records, ensure_ascii=False, separators=(",", ":"))
-            )
-        elif mode == "gp_catalogue":
-            records = fetch_gp_catalogue(session)
-            # Same guard as decays: an empty result almost always means the
-            # query failed, and clobbering a good asset with [] would strand
-            # the consumer on stale elements for a whole cycle.
-            if records:
-                (DATA_DIR / "gp_catalogue.json").write_text(
-                    json.dumps(records, ensure_ascii=False,
-                               separators=(",", ":"))
-                )
-            else:
-                print("[spacetrack] gp catalogue returned 0 records; "
-                      "not writing gp_catalogue.json", file=sys.stderr)
-        elif mode == "decays":
-            records = fetch_recent_decays(session)
-            # Only publish a non-empty asset: an empty list would usually
-            # mean the query failed, and clobbering a good previous asset
-            # with [] would hide real decays from the puller for an hour.
-            if records:
-                (DATA_DIR / "decays.json").write_text(
-                    json.dumps(records, ensure_ascii=False,
-                               separators=(",", ":"))
-                )
-            else:
-                print("[spacetrack] decays returned 0 records; "
-                      "not writing decays.json", file=sys.stderr)
-        elif mode == "gp":
-            slugs = sys.argv[2:]
-            if not slugs:
-                print("[spacetrack] no slugs given to gp mode", file=sys.stderr)
-                return 1
-            for slug in slugs:
-                records = fetch_gp_for_slug(session, slug)
-                if not records:
-                    continue
-                # Merge with whatever CelesTrak already wrote — Space-Track
-                # adds satellites missing from CelesTrak (e.g. very recent
-                # yinhe / lynk launches). Dedup by NORAD_CAT_ID, ST wins
-                # because its TLEs are usually more recent.
-                target = DATA_DIR / f"{slug}.json"
-                merged: Dict[int, Dict] = {}
-                if target.exists():
-                    try:
-                        existing = json.loads(target.read_text() or "[]")
-                        for r in existing:
-                            nid = r.get("NORAD_CAT_ID")
-                            if nid:
-                                merged[int(nid)] = r
-                    except (OSError, json.JSONDecodeError):
-                        pass
-                for r in records:
+def _merge_groups(session, slugs):
+    for slug in slugs:
+        records = fetch_gp_for_slug(session, slug)
+        if not records:
+            continue
+        # Merge with whatever CelesTrak already wrote — Space-Track
+        # adds satellites missing from CelesTrak (e.g. very recent
+        # yinhe / lynk launches). Dedup by NORAD_CAT_ID, ST wins
+        # because its TLEs are usually more recent.
+        target = DATA_DIR / f"{slug}.json"
+        merged: Dict[int, Dict] = {}
+        if target.exists():
+            try:
+                existing = json.loads(target.read_text() or "[]")
+                for r in existing:
                     nid = r.get("NORAD_CAT_ID")
                     if nid:
                         merged[int(nid)] = r
-                merged_records = list(merged.values())
-                # Fill in TLE_LINE1/2 for OMM-only records (very recent
-                # launches whose plain TLE strings haven't been published).
-                merged_records, filled = fill_missing_tle_lines(merged_records)
-                if filled:
-                    print(f"[spacetrack] {slug}: synthesised TLE lines for "
-                          f"{filled} OMM-only records")
-                target.write_text(
-                    json.dumps(merged_records, ensure_ascii=False,
-                               separators=(",", ":"))
-                )
-                print(f"[spacetrack] merged {slug}: {len(merged_records)} total")
-        else:
-            print(f"[spacetrack] unknown mode {mode}", file=sys.stderr)
-            return 1
+            except (OSError, json.JSONDecodeError):
+                pass
+        for r in records:
+            nid = r.get("NORAD_CAT_ID")
+            if nid:
+                merged[int(nid)] = r
+        merged_records = list(merged.values())
+        # Fill in TLE_LINE1/2 for OMM-only records (very recent
+        # launches whose plain TLE strings haven't been published).
+        merged_records, filled = fill_missing_tle_lines(merged_records)
+        if filled:
+            print(f"[spacetrack] {slug}: synthesised TLE lines for "
+                  f"{filled} OMM-only records")
+        target.write_text(
+            json.dumps(merged_records, ensure_ascii=False,
+                       separators=(",", ":"))
+        )
+        print(f"[spacetrack] merged {slug}: {len(merged_records)} total")
+
+
+FETCHERS = {
+    "satcat": fetch_satcat,
+    "gp_catalogue": fetch_gp_catalogue,
+    "decays": fetch_recent_decays,
+}
+
+
+def refresh(tasks, slugs):
+    """One session per release. Keep failures separate from empty groups."""
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    session = _login()
+    if not session:
+        return dict.fromkeys(tasks, "SESSION_FAILED")
+    errors = {}
+    try:
+        for index, task in enumerate(tasks):
+            try:
+                if task == "gp":
+                    _merge_groups(session, slugs)
+                    continue
+                records = FETCHERS[task](session)
+                if not records:
+                    raise QueryFailed("EMPTY")
+                target = DATA_DIR / f"{task}.json"
+                tmp = target.with_suffix(".tmp")
+                tmp.write_text(json.dumps(records, ensure_ascii=False, separators=(",", ":")))
+                tmp.replace(target)
+            except QueryFailed as exc:
+                code = str(exc)
+                print(f"[spacetrack] {task}: {code}", file=sys.stderr)
+                errors[task] = code
+                if code in ("AUTH_REJECTED", "RATE_LIMITED", "INVALID_RESPONSE"):
+                    errors.update(dict.fromkeys(tasks[index + 1:], code))
+                    break
     finally:
         _logout(session)
+    return errors
 
-    return 0
+
+def main() -> int:
+    args = sys.argv[1:]
+    if not args or args[0] not in (*FETCHERS, "gp") or args == ["gp"]:
+        print("usage: fetch_spacetrack.py satcat | decays | gp_catalogue "
+              "| gp <slug> [<slug> ...]", file=sys.stderr)
+        return 1
+    return 2 if refresh(args[:1], args[1:]) else 0
 
 
 if __name__ == "__main__":
