@@ -8,16 +8,22 @@ The China-side production server (`backend/services/data_puller.py`) pulls
 JSON assets from this Release through several CDNs (raw.githubusercontent,
 ghproxy, jsdelivr, OSS), so it never has to talk to CelesTrak / Space-Track
 directly. Each refresh checks the previous manifest against the release.
-SATCAT and GP catalogue have independent 20-hour gates; decays run hourly.
-Empty or failed critical queries never publish an empty file. A failed refresh
-can still publish healthy groups and carry valid older assets with their
-original fetched_at_utc. Check manifest.upstream_errors and the Action outcome.
-An authentication rejection stops the session; check account access before
-retrying. The separate backfill workflow keeps its cursor on a failed window.
-It requires the existing backfill-latest cursor and uses the release inventory
-after retention plus the current batch to index daily files. It never restores
-hundreds of day payloads into the runner. A manual repair does not replace
-the frontier. A missing listing or cursor requires investigation, not a reset.
+The ordinary group refresh stays hourly. For authorized access only,
+one daily session after 17:00 UTC fetches SATCAT and the GP catalogue.
+Derive recent decays and group supplements locally, never by polling each name.
+A shared, non-secret release marker reserves a minimum 24-hour interval before
+login. If no marker exists, a run was interrupted or access was refused, the
+owner must review account authorization and previous consumption in the daily
+window. No manual dispatch bypasses the minimum interval. Prior metadata must
+be readable. Do not remove markers or switch identities to retry.
+
+Healthy groups still publish if a required asset is missing. Previous valid
+assets keep their original fetched_at_utc. Check manifest.upstream_errors and
+the Action outcome. The separate history workflow only inventories retained
+assets. Keep all existing day files and the frontier; use already downloaded
+official annual archives on the consumer for bulk history.
+
+Policy: https://www.space-track.org/documentation#api-use-guidelines
 
 ## Layout
 

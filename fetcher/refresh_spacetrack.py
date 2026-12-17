@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -31,15 +32,6 @@ def verified_previous(previous, assets):
     return valid
 
 
-def due(entry, now):
-    try:
-        fetched = datetime.strptime(entry["fetched_at_utc"], "%Y-%m-%dT%H:%M:%SZ")
-    except (KeyError, ValueError, TypeError):
-        return True
-    age = (now - fetched.replace(tzinfo=timezone.utc)).total_seconds()
-    return not 0 <= age < 20 * 3600
-
-
 def read_json(path, default):
     try:
         value = path.read_text()
@@ -51,20 +43,71 @@ def read_json(path, default):
     return default
 
 
+# A single, serialized publisher. Reserve BEFORE login, including failed runs.
+# The marker is intentionally outside data/ and contains no identity material.
+MARKER = "spacetrack-budget.json"
+PRODUCTS = ("satcat", "gp_catalogue", "decays")
+
+
+def _stamp(text):
+    return datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+
+
+def _reserve(root, now):
+    marker = root / MARKER
+    marker.write_text(json.dumps({"reserved_at": now.strftime("%Y-%m-%dT%H:%M:%SZ")}))
+    subprocess.run(["gh", "release", "upload", "latest", str(marker), "--clobber"],
+                   check=True, timeout=60, capture_output=True)
+
+
+def _now():
+    return datetime.now(timezone.utc)
+
+
+def run_daily(root, prior, assets, previous, slugs):
+    now = _now()
+    errors = dict(prior.get("upstream_errors") or {})
+    marker = next((a for a in assets if a.get("name") == MARKER), None)
+    reviewed = os.environ.get("REVIEWED") == "true"
+    if not prior or not assets:
+        return {"refresh": "REFRESH_FAILED"}, False
+    try:
+        last = _stamp(marker["created_at"]) if marker else None
+        generated = _stamp(prior["generated_at_utc"])
+        # An interrupted upload may have spent the budget even if no new
+        # manifest was published. Require review before resuming.
+        if last and last > generated:
+            errors["refresh"] = "REFRESH_FAILED"
+        if not marker or any(e in ("AUTH_REJECTED", "SESSION_FAILED", "REFRESH_FAILED")
+                             for e in errors.values()):
+            if not reviewed:
+                return errors or {"refresh": "REFRESH_FAILED"}, False
+        dates = [_stamp(e["fetched_at_utc"]) for k, e in previous.items() if k in PRODUCTS]
+        if last:
+            dates.append(last)
+        if (now.hour < 17 or now.minute in (0, 30) or
+                any((now - t).total_seconds() < 86400 for t in dates)):
+            return errors, False
+        _reserve(root, now)
+    except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError):
+        return {"refresh": "REFRESH_FAILED"}, False
+    errors = refresh(["satcat", "gp_catalogue"], slugs)
+    if "satcat" in errors:
+        errors["decays"] = errors["satcat"]
+    return errors, not errors
+
+
 def main():
     root = Path(os.environ["RUNNER_TEMP"])
-    previous = verified_previous(
-        read_json(root / "prev.json", {}), read_json(root / "assets.json", []))
+    prior = read_json(root / "prev.json", {})
+    assets = read_json(root / "assets.json", [])
+    previous = verified_previous(prior, assets)
     (root / "verified.json").write_text(json.dumps(previous))
-    now = datetime.now(timezone.utc)
-    daily = [key for key in ("satcat", "gp_catalogue")
-             if os.environ.get("FORCE_DAILY") == "true" or due(previous.get(key), now)]
     slugs = os.environ.get("EMPTY_SLUGS", "").split()
-    tasks = ["decays", *daily] + (["gp"] if slugs else [])
-    errors = refresh(tasks, slugs)
+    errors, snapshot = run_daily(root, prior, assets, previous, slugs)
     (root / "errors.json").write_text(json.dumps(errors))
     with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-        print("snapshot=" + str(bool(daily) and not errors).lower(), file=out)
+        print("snapshot=" + str(snapshot).lower(), file=out)
     return 2 if errors else 0
 
 

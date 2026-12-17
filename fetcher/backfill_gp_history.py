@@ -27,7 +27,7 @@ from urllib.parse import quote
 
 import requests
 
-from spacetrack_session import BASE_URL, login, logout as _logout
+from spacetrack_session import BASE_URL, logout as _logout
 
 TIMEOUT = 300
 USER_AGENT = "changshuospace-tle-mirror-backfill/1 (+https://github.com)"
@@ -92,7 +92,7 @@ WINDOW_HOURS = int(os.environ.get("BACKFILL_WINDOW_HOURS", "24"))
 
 
 def _login():
-    return login(USER_AGENT)
+    raise CursorUnavailable("Bulk history requires annual archive ingestion")
 
 
 class CursorUnavailable(RuntimeError):
@@ -428,4 +428,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit("Bulk GP_HISTORY polling retired. Use annual archives.")

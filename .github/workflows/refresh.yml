@@ -7,8 +7,8 @@ on:
     - cron: "15 * * * *"
   workflow_dispatch:
     inputs:
-      include_satcat:
-        description: "Force SATCAT refresh on this run"
+      reviewed:
+        description: "Owner confirmed Space-Track authorization and prior usage; cannot override daily budget"
         required: false
         default: "false"
 
@@ -81,7 +81,7 @@ jobs:
                   recs = []
               if not recs:
                   empty.append(f.stem)
-          # Always-augment slugs (yinhe / lynk) - re-query ST so the union of
+          # Always-augment slugs (yinhe / lynk) - filter the GP catalogue so the union of
           # CelesTrak + ST gets published.
           for slug in FORCE_SPACETRACK_SLUGS:
               if slug not in empty:
@@ -99,7 +99,8 @@ jobs:
         env:
           SPACETRACK_USER: ${{ secrets.SPACETRACK_USER }}
           SPACETRACK_PASS: ${{ secrets.SPACETRACK_PASS }}
-          FORCE_DAILY: ${{ github.event.inputs.include_satcat }}
+          GH_TOKEN: ${{ github.token }}
+          REVIEWED: ${{ github.event.inputs.reviewed }}
           EMPTY_SLUGS: ${{ steps.empty_groups.outputs.empty_slugs }}
         run: python refresh_spacetrack.py
 

@@ -47,7 +47,7 @@ class FreshnessTests(unittest.TestCase):
                 response.json.return_value = value
                 self.assertIn("satcat", fetch.refresh(["satcat"], []))
                 self.assertEqual(existing.read_text(), "previous")
-            response.json.return_value = [{"NORAD_CAT_ID": 1}]
+            response.json.return_value = [{"NORAD_CAT_ID": 1, "DECAY": datetime.now(timezone.utc).date().isoformat()}]
             self.assertFalse(fetch.refresh(["satcat"], []))
             self.assertEqual(json.loads(existing.read_text()), response.json.return_value)
 
@@ -60,7 +60,8 @@ class FreshnessTests(unittest.TestCase):
             meta = {"record_count": 2, "sha256": "a" * 64, "size_bytes": 15,
                     "fetched_at_utc": "2026-12-09T00:00:00Z"}
             old = {"satcat": dict(meta, record_count=0), "gp_catalogue": meta, "decays": meta}
-            assets = [{"name": k + ".json", "size": 15} for k in old]
+            old["generated_at_utc"] = "2026-12-16T12:00:00Z"
+            assets = [{"name": k + ".json", "size": 15} for k in old if k != "generated_at_utc"]
             assets[-1]["digest"] = "sha256:" + "b" * 64
             (root / "assets.json").write_text(json.dumps(assets))
             (root / "prev.json").write_text(json.dumps(old))
@@ -69,7 +70,8 @@ class FreshnessTests(unittest.TestCase):
                    "SPACETRACK_REPORT": str(root / "errors.json"), "EMPTY_SLUGS": "starlink"}
             login.return_value.get.return_value.status_code = 401
             manifest = data / "manifest.json"
-            with patch.dict(os.environ, env), patch.object(fetch, "DATA_DIR", data), \
+            with patch.dict(os.environ, env, REVIEWED="true"), patch.object(fetch, "DATA_DIR", data), \
+                    patch.object(plan, "_reserve"), patch.object(plan, "_now", return_value=datetime(2026, 12, 17, 18, 15, tzinfo=timezone.utc)), \
                     patch.object(build, "DATA_DIR", data), patch.object(build, "MANIFEST_PATH", manifest):
                 self.assertEqual(plan.main(), 2)
                 self.assertEqual(login.return_value.get.call_count, 2)  # first query + logout
@@ -83,11 +85,42 @@ class FreshnessTests(unittest.TestCase):
                 (data / "satcat.json").write_text("[]")
                 self.assertNotEqual(build.main(), 0)
 
-    def test_each_daily_asset_has_its_own_deadline(self):
-        now = datetime(2026, 12, 17, tzinfo=timezone.utc)
-        self.assertFalse(plan.due({"fetched_at_utc": "2026-12-16T18:00:00Z"}, now))
-        self.assertTrue(plan.due(None, now))
-        self.assertTrue(plan.due({"fetched_at_utc": "2026-12-15T18:00:00Z"}, now))
+    def test_daily_budget_and_review_are_independent(self):
+        """2026-12-17: a manual or repeated run must not query SATCAT twice."""
+        now = datetime(2026, 12, 17, 17, 21, tzinfo=timezone.utc)
+        prior = {"generated_at_utc": "2026-12-17T13:00:00Z"}
+        assets = [{"name": plan.MARKER, "created_at": "2026-12-16T18:00:00Z"}]
+        with patch.object(plan, "_now", return_value=now), patch.object(plan, "_reserve") as reserve, \
+                patch.object(plan, "refresh", return_value={}) as request, patch.dict(os.environ, REVIEWED="true"):
+            plan.run_daily(None, prior, assets, {}, [])
+            reserve.assert_not_called()
+            assets[0]["created_at"] = "2026-12-15T18:00:00Z"
+            prior["upstream_errors"] = {"satcat": "AUTH_REJECTED"}
+            with patch.dict(os.environ, REVIEWED="false"):
+                plan.run_daily(None, prior, assets, {}, [])
+            with patch.object(plan, "_now", return_value=now.replace(hour=15)):
+                plan.run_daily(None, prior, assets, {}, [])
+            request.assert_not_called()
+            reserve.side_effect = OSError()
+            self.assertFalse(plan.run_daily(None, prior, assets, {}, [])[1])
+            request.assert_not_called()
+            reserve.side_effect = None
+            self.assertTrue(plan.run_daily(None, prior, assets, {}, [])[1])
+            request.assert_called_once_with(["satcat", "gp_catalogue"], [])
+
+    def test_local_decays_and_fallback_use_only_two_queries(self):
+        """2026-12-17: hourly DECAY filters were additional SATCAT requests."""
+        with tempfile.TemporaryDirectory() as folder, patch.object(fetch, "_login") as login, \
+                patch.object(fetch, "DATA_DIR", Path(folder)):
+            session = login.return_value
+            response = session.get.return_value
+            response.status_code = 200
+            response.json.return_value = [{"NORAD_CAT_ID": 1, "OBJECT_NAME": "EXAMPLE",
+                                           "DECAY": datetime.now(timezone.utc).date().isoformat()}]
+            self.assertEqual(fetch.refresh(["satcat", "gp_catalogue"], ["lynk", "yinhe"]), {})
+            self.assertEqual(session.get.call_count, 3)  # SATCAT, GP and logout
+            self.assertEqual(json.loads((Path(folder) / "decays.json").read_text()),
+                             response.json.return_value)
 
     def test_index_published_and_new_backfill_days(self):
         """2026-12-17: restoring every day repeatedly wasted the pre-query window."""
