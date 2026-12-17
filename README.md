@@ -46,8 +46,8 @@ data/                              # generated (gitignored, only present in rele
    `git remote add origin git@github.com:your-org/changshuospace-tle-mirror.git`
    and `git push -u origin main`
 3. In GitHub repo Settings → Secrets and variables → Actions, add:
-   - `SPACETRACK_USER` — Space-Track account #1 (mirror-only, separate from
-     the China server's emergency pool)
+   - `SPACETRACK_USER` — one authorized mirror identity, maintained by its owner.
+     Do not reuse it in the emergency collector or rotate identities on refusal.
    - `SPACETRACK_PASS`
 4. Settings → Actions → General → Workflow permissions → "Read and write"
    so the workflow can publish Releases.
@@ -55,6 +55,13 @@ data/                              # generated (gitignored, only present in rele
    release `latest` with `manifest.json` + per-group JSON assets.
 
 ## Output schema
+
+`spacetrack_decision` describes this run only. `REVIEW_REQUIRED`,
+`OUTSIDE_WINDOW`, `DAILY_BUDGET`, `METADATA_UNAVAILABLE` and
+`RESERVATION_FAILED` all mean **no login sent**. `REFRESH_ATTEMPTED`
+means the refresh code ran, not that login or any data query succeeded.
+`UNKNOWN` indicates missing decision metadata. `upstream_errors` can carry
+earlier failures; it is not a count of new login attempts.
 
 `manifest.json`
 

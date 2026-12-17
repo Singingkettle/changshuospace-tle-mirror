@@ -70,7 +70,7 @@ def run_daily(root, prior, assets, previous, slugs):
     marker = next((a for a in assets if a.get("name") == MARKER), None)
     reviewed = os.environ.get("REVIEWED") == "true"
     if not prior or not assets:
-        return {"refresh": "REFRESH_FAILED"}, False
+        return {"refresh": "REFRESH_FAILED"}, False, "METADATA_UNAVAILABLE"
     try:
         last = _stamp(marker["created_at"]) if marker else None
         generated = _stamp(prior["generated_at_utc"])
@@ -81,20 +81,24 @@ def run_daily(root, prior, assets, previous, slugs):
         if not marker or any(e in ("AUTH_REJECTED", "SESSION_FAILED", "REFRESH_FAILED")
                              for e in errors.values()):
             if not reviewed:
-                return errors or {"refresh": "REFRESH_FAILED"}, False
+                return errors or {"refresh": "REFRESH_FAILED"}, False, "REVIEW_REQUIRED"
         dates = [_stamp(e["fetched_at_utc"]) for k, e in previous.items() if k in PRODUCTS]
         if last:
             dates.append(last)
-        if (now.hour < 17 or now.minute in (0, 30) or
-                any((now - t).total_seconds() < 86400 for t in dates)):
-            return errors, False
+        if now.hour < 17 or now.minute in (0, 30):
+            return errors, False, "OUTSIDE_WINDOW"
+        if any((now - t).total_seconds() < 86400 for t in dates):
+            return errors, False, "DAILY_BUDGET"
+    except (KeyError, TypeError, ValueError):
+        return {"refresh": "REFRESH_FAILED"}, False, "METADATA_UNAVAILABLE"
+    try:
         _reserve(root, now)
-    except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError):
-        return {"refresh": "REFRESH_FAILED"}, False
+    except (OSError, subprocess.SubprocessError):
+        return {"refresh": "REFRESH_FAILED"}, False, "RESERVATION_FAILED"
     errors = refresh(["satcat", "gp_catalogue"], slugs)
     if "satcat" in errors:
         errors["decays"] = errors["satcat"]
-    return errors, not errors
+    return errors, not errors, "REFRESH_ATTEMPTED"
 
 
 def main():
@@ -104,9 +108,13 @@ def main():
     previous = verified_previous(prior, assets)
     (root / "verified.json").write_text(json.dumps(previous))
     slugs = os.environ.get("EMPTY_SLUGS", "").split()
-    errors, snapshot = run_daily(root, prior, assets, previous, slugs)
+    errors, snapshot, decision = run_daily(root, prior, assets, previous, slugs)
+    print(f"[spacetrack] current run: {decision}")
+    if decision != "REFRESH_ATTEMPTED":
+        print("[spacetrack] no login sent; earlier source errors may be retained")
     (root / "errors.json").write_text(json.dumps(errors))
     with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+        print("decision=" + decision, file=out)
         print("snapshot=" + str(snapshot).lower(), file=out)
     return 2 if errors else 0
 

@@ -74,9 +74,12 @@ class FreshnessTests(unittest.TestCase):
                     patch.object(plan, "_reserve"), patch.object(plan, "_now", return_value=datetime(2026, 12, 17, 18, 15, tzinfo=timezone.utc)), \
                     patch.object(build, "DATA_DIR", data), patch.object(build, "MANIFEST_PATH", manifest):
                 self.assertEqual(plan.main(), 2)
+                self.assertIn("decision=REFRESH_ATTEMPTED", (root / "out").read_text())
+                os.environ["SPACETRACK_DECISION"] = "REFRESH_ATTEMPTED"
                 self.assertEqual(login.return_value.get.call_count, 2)  # first query + logout
                 self.assertEqual(build.main(), 0)
                 result = json.loads(manifest.read_text())
+                self.assertEqual(result["spacetrack_decision"], "REFRESH_ATTEMPTED")
                 self.assertIn("starlink", result["groups"])
                 self.assertEqual(result["upstream_errors"]["decays"], "AUTH_REJECTED")
                 self.assertNotIn("satcat", result)
@@ -85,6 +88,17 @@ class FreshnessTests(unittest.TestCase):
                 (data / "satcat.json").write_text("[]")
                 self.assertNotEqual(build.main(), 0)
 
+    def test_prior_failure_is_not_a_new_login(self):
+        """2026-12-17: hourly releases repeated an earlier session error during review."""
+        prior = {"generated_at_utc": "2026-12-17T03:02:11Z",
+                 "upstream_errors": {"satcat": "SESSION_FAILED"}}
+        with patch.dict(os.environ, REVIEWED="false"), patch.object(plan, "refresh") as request, \
+                patch.object(plan, "_reserve") as reserve:
+            result = plan.run_daily(None, prior, [{"name": "manifest.json"}], {}, [])
+            self.assertEqual(result, (prior["upstream_errors"], False, "REVIEW_REQUIRED"))
+            request.assert_not_called()
+            reserve.assert_not_called()
+
     def test_daily_budget_and_review_are_independent(self):
         """2026-12-17: a manual or repeated run must not query SATCAT twice."""
         now = datetime(2026, 12, 17, 17, 21, tzinfo=timezone.utc)
@@ -92,14 +106,14 @@ class FreshnessTests(unittest.TestCase):
         assets = [{"name": plan.MARKER, "created_at": "2026-12-16T18:00:00Z"}]
         with patch.object(plan, "_now", return_value=now), patch.object(plan, "_reserve") as reserve, \
                 patch.object(plan, "refresh", return_value={}) as request, patch.dict(os.environ, REVIEWED="true"):
-            plan.run_daily(None, prior, assets, {}, [])
+            self.assertEqual(plan.run_daily(None, prior, assets, {}, [])[2], "DAILY_BUDGET")
             reserve.assert_not_called()
             assets[0]["created_at"] = "2026-12-15T18:00:00Z"
             prior["upstream_errors"] = {"satcat": "AUTH_REJECTED"}
             with patch.dict(os.environ, REVIEWED="false"):
                 plan.run_daily(None, prior, assets, {}, [])
             with patch.object(plan, "_now", return_value=now.replace(hour=15)):
-                plan.run_daily(None, prior, assets, {}, [])
+                self.assertEqual(plan.run_daily(None, prior, assets, {}, [])[2], "OUTSIDE_WINDOW")
             request.assert_not_called()
             reserve.side_effect = OSError()
             self.assertFalse(plan.run_daily(None, prior, assets, {}, [])[1])

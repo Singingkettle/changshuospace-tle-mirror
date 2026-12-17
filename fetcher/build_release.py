@@ -184,6 +184,11 @@ def main() -> int:
             if key not in manifest:
                 errors.setdefault(key, "MISSING")
         manifest["upstream_errors"] = errors
+        decision = os.environ.get("SPACETRACK_DECISION")
+        manifest["spacetrack_decision"] = decision if decision in {
+            "METADATA_UNAVAILABLE", "REVIEW_REQUIRED", "OUTSIDE_WINDOW",
+            "DAILY_BUDGET", "RESERVATION_FAILED", "REFRESH_ATTEMPTED",
+        } else "UNKNOWN"
 
     MANIFEST_PATH.write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2)

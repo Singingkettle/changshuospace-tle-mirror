@@ -118,6 +118,7 @@ jobs:
           GH_TAG:   latest
           CARRY_FORWARD_MANIFEST: ${{ runner.temp }}/verified.json
           SPACETRACK_REPORT: ${{ runner.temp }}/errors.json
+          SPACETRACK_DECISION: ${{ steps.spacetrack.outputs.decision }}
         run: python build_release.py
 
       - name: Upload to rolling 'latest' Release
